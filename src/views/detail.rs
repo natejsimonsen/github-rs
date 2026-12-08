@@ -557,7 +557,9 @@ fn merge_actions(app: &mut App, ui: &mut Ui, p: &Palette, d: &PrDetail) {
         }
         return;
     }
-    let ms = detail_merge_status(p, d, None);
+    // Same status as the bar at the top: approved with required checks done
+    // offers Merge, never auto-merge.
+    let ms = pr_merge_status(app, p, d);
     let ready = ms.as_ref().is_some_and(|m| m.short == "Ready to merge");
     let method = app.chosen_merge_method(d);
     let label = crate::app::merge_method_label(&method);
@@ -587,6 +589,13 @@ fn merge_actions(app: &mut App, ui: &mut Ui, p: &Palette, d: &PrDetail) {
     } else {
         split_button(app, ui, p, d, label, &method, ready, &why, Action::AskMerge);
     }
+}
+
+/// `detail_merge_status` with the list's state as the fallback, exactly as
+/// the bar at the top computes it, so every merge control agrees.
+fn pr_merge_status(app: &App, p: &Palette, d: &PrDetail) -> Option<super::MergeStatus> {
+    let list_state = app.selected.as_ref().filter(|s| s.id == d.id).and_then(|s| s.merge_state_status.as_deref());
+    detail_merge_status(p, d, list_state)
 }
 
 /// GitHub's split button: "Squash and merge" on the left (asks to confirm),
@@ -823,7 +832,7 @@ fn details_panel(app: &mut App, ui: &mut Ui, p: &Palette, d: &Arc<PrDetail>) {
                 ui.add_space(8.0);
                 row_separator(ui);
                 ui.add_space(12.0);
-                egui::ScrollArea::vertical().id_salt("details-scroll").auto_shrink([false, false]).show(ui, |ui| sidebar(ui, p, d));
+                egui::ScrollArea::vertical().id_salt("details-scroll").auto_shrink([false, false]).show(ui, |ui| sidebar(app, ui, p, d));
             } else {
                 toggle |= icon_button(ui, Icon::SidebarRightOpen, "Show details (⇧⌘B)", p).clicked();
             }
@@ -1871,7 +1880,7 @@ fn merge_box(app: &mut App, ui: &mut Ui, p: &Palette, d: &PrDetail) {
             let ok = lines.iter().all(|l| l.color == p.open);
             big_icon = Icon::PrMerged;
             // Same color as the bar at the top, so the two never disagree.
-            let bar = detail_merge_status(p, d, None).map(|m| m.color);
+            let bar = pr_merge_status(app, p, d).map(|m| m.color);
             big_color = if ok {
                 p.open_emphasis
             } else if d.is_draft {
@@ -2288,14 +2297,17 @@ impl Format {
     }
 }
 
-fn sidebar(ui: &mut Ui, p: &Palette, d: &PrDetail) {
-    let section = |ui: &mut Ui, title: &str, body: &mut dyn FnMut(&mut Ui)| {
-        ui.label(RichText::new(title).font(theme::bold(theme::TEXT_BODY)).color(p.fg_muted));
-        ui.add_space(6.0);
+fn sidebar(app: &mut App, ui: &mut Ui, p: &Palette, d: &PrDetail) {
+    let section_body = |ui: &mut Ui, body: &mut dyn FnMut(&mut Ui)| {
         body(ui);
         ui.add_space(12.0);
         row_separator(ui);
         ui.add_space(12.0);
+    };
+    let section = |ui: &mut Ui, title: &str, body: &mut dyn FnMut(&mut Ui)| {
+        ui.label(RichText::new(title).font(theme::bold(theme::TEXT_BODY)).color(p.fg_muted));
+        ui.add_space(6.0);
+        section_body(ui, body);
     };
 
     // Reviewers: people asked to review, plus everyone who reviewed, with
@@ -2352,7 +2364,20 @@ fn sidebar(ui: &mut Ui, p: &Palette, d: &PrDetail) {
             });
         }
     });
-    section(ui, "Labels", &mut |ui| {
+    // Labels has its own header: a gear on the right opens the picker.
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Labels").font(theme::bold(theme::TEXT_BODY)).color(p.fg_muted));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let gear = super::icon_button_plain(ui, Icon::Gear, "Edit labels", p);
+            if gear.clicked() {
+                app.label_filter.clear();
+                app.actions.push(Action::LoadRepoLabels(d.repository.name_with_owner.clone()));
+            }
+            label_picker(app, p, d, &gear);
+        });
+    });
+    ui.add_space(6.0);
+    section_body(ui, &mut |ui| {
         if d.labels.nodes.is_empty() {
             ui.label(RichText::new("None yet").size(theme::TEXT_DENSE).color(p.fg_muted));
         }
@@ -2365,6 +2390,73 @@ fn sidebar(ui: &mut Ui, p: &Palette, d: &PrDetail) {
             for l in labels {
                 let (bg, fg, border) = theme::label_colors(&l.color, p);
                 pill(ui, &l.name, theme::bold(theme::TEXT_DENSE), bg, fg, border);
+            }
+        });
+    });
+}
+
+/// GitHub's "Apply labels to this pull request" menu: a filter box and every
+/// label in the repo, ticked if the PR has it. Each click adds or removes one.
+fn label_picker(app: &mut App, p: &Palette, d: &PrDetail, gear: &egui::Response) {
+    let repo = &d.repository.name_with_owner;
+    egui::Popup::menu(gear).align(egui::RectAlign::BOTTOM_END).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+        ui.set_width(300.0);
+        ui.label(RichText::new("Apply labels to this pull request").font(theme::bold(theme::TEXT_DENSE)).color(p.fg));
+        ui.add_space(6.0);
+        let id = ui.id().with("label-filter");
+        let clearable = !app.label_filter.is_empty();
+        let (field, cleared) = super::search_input(ui, id, &mut app.label_filter, "Filter labels", clearable, "Clear filter", p);
+        if cleared {
+            app.label_filter.clear();
+        }
+        if !field.has_focus() && app.label_filter.is_empty() && !ui.memory(|m| m.focused().is_some()) {
+            field.request_focus();
+        }
+        ui.add_space(6.0);
+        let entry = app.repo_labels.get(repo);
+        let Some(all) = entry.and_then(|e| e.data.clone()) else {
+            match entry.and_then(|e| e.error.clone()) {
+                Some(e) => ui.label(RichText::new(format!("Couldn't load labels: {e}")).size(theme::TEXT_DENSE).color(p.closed)),
+                None => ui.add(egui::Spinner::new().size(theme::ICON)),
+            };
+            return;
+        };
+        let q = app.label_filter.trim().to_lowercase();
+        let shown: Vec<&crate::github::Label> = all.iter().filter(|l| q.is_empty() || l.name.to_lowercase().contains(&q)).collect();
+        if shown.is_empty() {
+            let text = if all.is_empty() { "This repository has no labels." } else { "No labels match." };
+            ui.label(RichText::new(text).size(theme::TEXT_DENSE).color(p.fg_muted));
+            return;
+        }
+        egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+            for l in shown {
+                let on = d.labels.nodes.iter().any(|x| x.name == l.name);
+                let about = l.description.as_deref().filter(|s| !s.is_empty());
+                let h = if about.is_some() { 44.0 } else { 30.0 };
+                let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
+                r.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, on, &l.name));
+                if r.hovered() {
+                    ui.painter().rect_filled(rect, 6.0, p.hover_row);
+                }
+                let top = rect.top() + 15.0;
+                let b = Rect::from_center_size(pos2(rect.left() + 14.0, top), vec2(theme::CHECK_BOX, theme::CHECK_BOX));
+                super::paint_checkbox(ui.painter(), b, on, r.hovered(), p);
+                let (bg, _, border) = theme::label_colors(&l.color, p);
+                let dot = pos2(rect.left() + 36.0, top);
+                ui.painter().circle(dot, 7.0, bg, Stroke::new(1.0, border));
+                let x = rect.left() + 52.0;
+                let w = rect.right() - x - 8.0;
+                let name = ui.painter().layout(l.name.clone(), theme::bold(theme::TEXT_BODY), p.fg, w);
+                ui.painter().galley(pos2(x, top - name.size().y / 2.0), name, p.fg);
+                if let Some(about) = about {
+                    let mut job = egui::text::LayoutJob::simple_singleline(about.to_string(), theme::body(theme::TEXT_SMALL), p.fg_muted);
+                    job.wrap = egui::text::TextWrapping::truncate_at_width(w);
+                    let g = ui.painter().layout_job(job);
+                    ui.painter().galley(pos2(x, top + 9.0), g, p.fg_muted);
+                }
+                if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    app.actions.push(Action::SetLabel(l.clone(), !on));
+                }
             }
         });
     });
