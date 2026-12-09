@@ -1556,7 +1556,9 @@ pub fn detail_merge_status(p: &Palette, d: &PrDetail, list_state: Option<&str>) 
     if unresolved > 0 {
         why.push(plural(unresolved, "unresolved conversation", "unresolved conversations"));
     }
-    let ready = why.is_empty() && d.mergeable == "MERGEABLE";
+    // GitHub fills in `mergeable` lazily, so UNKNOWN isn't a reason to wait.
+    // Only a real conflict is.
+    let ready = why.is_empty() && d.mergeable != "CONFLICTING";
     let state = match gh_state {
         Some("BLOCKED") | Some("UNKNOWN") | None if ready => Some("CLEAN"),
         other => other,
@@ -1654,5 +1656,43 @@ pub fn elide_front(painter: &egui::Painter, text: &str, font: egui::FontId, max_
     match starts.get(lo) {
         Some(&i) => format!("…{}", &text[i..]),
         None => "…".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An approved PR with no checks, in the given GitHub merge states.
+    fn pr(mergeable: &str, state: &str, required: &str) -> PrDetail {
+        serde_json::from_value(serde_json::json!({
+            "id": "PR_1", "number": 1, "title": "t", "url": "u", "body": "", "state": "OPEN", "isDraft": false,
+            "createdAt": "2026-01-01T00:00:00Z", "mergedAt": null, "additions": 0, "deletions": 0, "changedFiles": 0,
+            "baseRefName": "main", "headRefName": "x", "mergeable": mergeable, "mergeStateStatus": state,
+            "autoMergeRequest": null, "reviewDecision": "APPROVED", "author": { "login": "me", "avatarUrl": "" },
+            "latestOpinionatedReviews": { "nodes": [{ "state": "APPROVED", "author": { "login": "you", "avatarUrl": "" } }] },
+            "repository": { "nameWithOwner": "o/r" }, "labels": { "nodes": [] }, "assignees": { "nodes": [] },
+            "reviewRequests": { "nodes": [] }, "comments": { "nodes": [] }, "reviews": { "nodes": [] },
+            "commits": { "totalCount": 0, "nodes": [] },
+            "checks": [{ "name": "build", "result": required, "required": true }]
+        }))
+        .unwrap()
+    }
+
+    fn short(d: &PrDetail) -> &'static str {
+        detail_merge_status(&theme::LIGHT, d, None).unwrap().short
+    }
+
+    #[test]
+    fn approved_with_checks_done_is_ready_while_github_is_still_computing() {
+        // What GitHub returns for a while after a push: both fields UNKNOWN.
+        assert_eq!(short(&pr("UNKNOWN", "UNKNOWN", "SUCCESS")), "Ready to merge");
+        assert_eq!(short(&pr("MERGEABLE", "BLOCKED", "SUCCESS")), "Ready to merge");
+    }
+
+    #[test]
+    fn running_required_check_or_conflict_is_not_ready() {
+        assert_ne!(short(&pr("UNKNOWN", "UNKNOWN", "PENDING")), "Ready to merge");
+        assert_ne!(short(&pr("CONFLICTING", "BLOCKED", "SUCCESS")), "Ready to merge");
     }
 }

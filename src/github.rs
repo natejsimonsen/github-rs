@@ -237,8 +237,13 @@ impl PrSummary {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct Label {
+    /// Needed to add or remove it. Missing in list rows.
+    #[serde(default)]
+    pub id: String,
     pub name: String,
     pub color: String,
+    #[serde(default)]
+    pub description: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -813,9 +818,31 @@ impl Client {
     }
 
     pub fn detail(&self, id: &str) -> Result<PrDetail> {
-        let q = format!("query($id: ID!) {{ node(id: $id) {{ ... on PullRequest {{ {} }} }} }}", DETAIL_FIELDS.replace("PR_ARG", "pullRequestId: $id"));
+        let q = format!("query($id: ID!) {{ node(id: $id) {{ ... on PullRequest {{ {} }} }} }}", detail_fields("pullRequestId: $id"));
         let mut data = self.graphql(&q, json!({ "id": id }))?;
-        parse_detail(data["node"].take())
+        let node = data["node"].take();
+        let more = next_checks_cursor(&node["head"]);
+        let mut d = parse_detail(node)?;
+        self.more_checks(&mut d, more);
+        Ok(d)
+    }
+
+    /// Checks past the first page, so a required check on page 2 still
+    /// counts. Best effort: on error we keep what we have.
+    fn more_checks(&self, d: &mut PrDetail, mut cursor: Option<String>) {
+        let q = format!(
+            "query($id: ID!, $after: String) {{ node(id: $id) {{ ... on PullRequest {{
+               head: commits(last: 1) {{ nodes {{ commit {{ statusCheckRollup {{ contexts(first: 100, after: $after) {{ {} }} }} }} }} }} }} }} }}",
+            CHECK_FIELDS.replace("PR_ARG", "pullRequestId: $id")
+        );
+        // Ten pages is 1,000 checks: plenty, and stops a runaway loop.
+        for _ in 0..10 {
+            let Some(after) = cursor.take() else { break };
+            let Ok(mut v) = self.graphql(&q, json!({ "id": d.id, "after": after })) else { break };
+            let head = v["node"]["head"].take();
+            d.checks.extend(parse_checks(&head));
+            cursor = next_checks_cursor(&head);
+        }
     }
 
     /// The same as `detail`, by repo and number, for when the PR's id isn't
@@ -823,11 +850,15 @@ impl Client {
     pub fn detail_by_number(&self, repo: &str, number: u64) -> Result<PrDetail> {
         let q = format!(
             "query($owner: String!, $name: String!, $n: Int!) {{ repository(owner: $owner, name: $name) {{ pullRequest(number: $n) {{ {} }} }} }}",
-            DETAIL_FIELDS.replace("PR_ARG", "pullRequestNumber: $n")
+            detail_fields("pullRequestNumber: $n")
         );
         let (owner, name) = repo.split_once('/').unwrap_or((repo, ""));
         let mut data = self.graphql(&q, json!({ "owner": owner, "name": name, "n": number }))?;
-        parse_detail(data["repository"]["pullRequest"].take())
+        let node = data["repository"]["pullRequest"].take();
+        let more = next_checks_cursor(&node["head"]);
+        let mut d = parse_detail(node)?;
+        self.more_checks(&mut d, more);
+        Ok(d)
     }
 
     /// All changed files with their patches. GitHub caps this at 3000 files.
@@ -1004,6 +1035,39 @@ impl Client {
         self.mutate("mutation($id: ID!) { disablePullRequestAutoMerge(input: { pullRequestId: $id }) { clientMutationId } }", json!({ "id": pr_id }))
     }
 
+    /// Every label in a repo, by name.
+    pub fn repo_labels(&self, repo: &str) -> Result<Vec<Label>> {
+        let (owner, name) = repo.split_once('/').ok_or_else(|| Error::Other(format!("Bad repo name: {repo}")))?;
+        let mut out = Vec::new();
+        let mut after = Value::Null;
+        // 10 pages of 100 is plenty; stops a runaway loop.
+        for _ in 0..10 {
+            let v = self.graphql_checked(
+                "query($o: String!, $n: String!, $after: String) { repository(owner: $o, name: $n) {
+                   labels(first: 100, after: $after, orderBy: { field: NAME, direction: ASC }) {
+                     pageInfo { hasNextPage endCursor } nodes { id name color description } } } }",
+                json!({ "o": owner, "n": name, "after": after }),
+            )?;
+            let labels = &v["repository"]["labels"];
+            out.extend(labels["nodes"].as_array().into_iter().flatten().filter_map(|n| serde_json::from_value::<Label>(n.clone()).ok()));
+            if !labels["pageInfo"]["hasNextPage"].as_bool().unwrap_or(false) {
+                break;
+            }
+            after = labels["pageInfo"]["endCursor"].clone();
+        }
+        Ok(out)
+    }
+
+    /// Add (true) or remove a label on a PR.
+    pub fn set_label(&self, pr_id: &str, label_id: &str, on: bool) -> Result<()> {
+        let q = if on {
+            "mutation($id: ID!, $l: [ID!]!) { addLabelsToLabelable(input: { labelableId: $id, labelIds: $l }) { clientMutationId } }"
+        } else {
+            "mutation($id: ID!, $l: [ID!]!) { removeLabelsFromLabelable(input: { labelableId: $id, labelIds: $l }) { clientMutationId } }"
+        };
+        self.mutate(q, json!({ "id": pr_id, "l": [label_id] }))
+    }
+
     pub fn comment(&self, repo: &str, number: u64, body: &str) -> Result<()> {
         self.rest_post(&format!("/repos/{repo}/issues/{number}/comments"), json!({ "body": body }))
     }
@@ -1136,7 +1200,7 @@ const DETAIL_FIELDS: &str = r#"
   } }
   author { login avatarUrl(size: 80) }
   repository { nameWithOwner autoMergeAllowed mergeCommitAllowed squashMergeAllowed rebaseMergeAllowed viewerDefaultMergeMethod }
-  labels(first: 20) { nodes { name color } }
+  labels(first: 20) { nodes { id name color } }
   assignees(first: 10) { nodes { login avatarUrl(size: 80) } }
   reviewRequests(first: 20) { nodes { requestedReviewer {
     ... on User { login avatarUrl(size: 80) } ... on Team { name } } } }
@@ -1173,13 +1237,26 @@ const DETAIL_FIELDS: &str = r#"
     ... on PullRequestCommit { commit { oid abbreviatedOid messageHeadline committedDate
       statusCheckRollup { state } author { name user { login avatarUrl(size: 40) } } } }
   } }
-  head: commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { nodes {
+  head: commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { CHECK_FIELDS } } } } }
+"#;
+
+/// One page of the head commit's checks. Big repos run 200+.
+const CHECK_FIELDS: &str = "pageInfo { hasNextPage endCursor } nodes {
     __typename
     ... on CheckRun { name status conclusion detailsUrl title startedAt completedAt isRequired(PR_ARG)
       checkSuite { app { logoUrl(size: 40) } workflowRun { event workflow { name } } } }
     ... on StatusContext { context state targetUrl description avatarUrl(size: 40) isRequired(PR_ARG) }
-  } } } } } }
-"#;
+  }";
+
+fn detail_fields(pr_arg: &str) -> String {
+    DETAIL_FIELDS.replace("CHECK_FIELDS", CHECK_FIELDS).replace("PR_ARG", pr_arg)
+}
+
+/// Where the next page of checks starts, if there is one.
+fn next_checks_cursor(head: &Value) -> Option<String> {
+    let page = &head["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]["pageInfo"];
+    page["hasNextPage"].as_bool().filter(|&b| b).and(page["endCursor"].as_str().map(str::to_string))
+}
 
 fn parse_detail(node: Value) -> Result<PrDetail> {
     let checks = parse_checks(&node["head"]);

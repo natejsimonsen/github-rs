@@ -89,6 +89,18 @@ pub enum Msg {
         result: github::Result<()>,
         what: &'static str,
     },
+    /// Every label in a repo, for the label picker.
+    RepoLabels {
+        repo: String,
+        result: github::Result<Vec<github::Label>>,
+    },
+    /// Reply to adding (`on`) or removing a label.
+    Labeled {
+        pr_id: String,
+        name: String,
+        on: bool,
+        result: github::Result<()>,
+    },
     /// Reply to ticking a file's "Viewed" box.
     Viewed {
         id: String,
@@ -308,6 +320,10 @@ pub enum Action {
     ToggleHelp,
     /// Leave an owner or "owner/repo" out of every list (true), or bring it back.
     SetIgnored(String, bool),
+    /// Fetch a repo's labels for the picker, unless we have them.
+    LoadRepoLabels(String),
+    /// Add (true) or remove a label on the selected PR.
+    SetLabel(github::Label, bool),
 }
 
 pub struct Toast {
@@ -414,6 +430,12 @@ pub struct App {
     /// Resolved threads you expanded.
     pub open_threads: HashSet<String>,
     pub emojis: Arc<crate::gfm::Emojis>,
+    /// Each repo's labels, by "owner/repo", for the label picker.
+    pub repo_labels: HashMap<String, Loaded<Vec<github::Label>>>,
+    /// What's typed in the label picker's filter box.
+    pub label_filter: String,
+    /// Label changes still in flight, by PR id. The PR reloads when it hits 0.
+    labels_in_flight: HashMap<String, usize>,
     /// Full file texts for diff context, by (PR id, path). None while loading.
     file_texts: HashMap<(String, String), Option<Arc<Vec<String>>>>,
     /// Context lines revealed per hunk, by (PR id, path).
@@ -519,6 +541,9 @@ impl App {
             loading_more: HashSet::new(),
             advance_on_more: false,
             open_threads: HashSet::new(),
+            repo_labels: HashMap::new(),
+            label_filter: String::new(),
+            labels_in_flight: HashMap::new(),
             emojis: Arc::new(cache::load("emojis").map(crate::gfm::Emojis::new).unwrap_or_default()),
             md_text: HashMap::new(),
             file_texts: HashMap::new(),
@@ -792,6 +817,8 @@ impl App {
                 Msg::Emojis(_) => ("emojis", false),
                 Msg::FileText { .. } => ("file text", false),
                 Msg::Thread { .. } => ("thread", false),
+                Msg::RepoLabels { .. } => ("repo labels", false),
+                Msg::Labeled { .. } => ("labeled", false),
             };
             eprintln!("event {what}{} at {} ms", if stale { " (cache)" } else { "" }, self.started.elapsed().as_millis());
         }
@@ -1027,6 +1054,36 @@ impl App {
                     cache::store("emojis", &map);
                     self.emojis = Arc::new(crate::gfm::Emojis::new(map));
                     self.md_text.clear();
+                }
+            }
+            Msg::RepoLabels { repo, result } => {
+                let entry = self.repo_labels.entry(repo).or_default();
+                entry.loading = false;
+                match result {
+                    Ok(labels) => {
+                        entry.data = Some(Arc::new(labels));
+                        entry.error = None;
+                        entry.fetched = Some(Instant::now());
+                    }
+                    Err(e) => entry.error = Some(e.to_string()),
+                }
+            }
+            Msg::Labeled { pr_id, name, on, result } => {
+                let left = self.labels_in_flight.get_mut(&pr_id).map(|n| {
+                    *n = n.saturating_sub(1);
+                    *n
+                });
+                if let Err(e) = &result {
+                    let what = if on { "Adding" } else { "Removing" };
+                    self.show_toast(format!("{what} label \"{name}\" failed: {e}"), true);
+                }
+                // Reload once every change is in, so a reply for an earlier
+                // click can't undo a later one on screen.
+                if left.unwrap_or(0) == 0 {
+                    self.labels_in_flight.remove(&pr_id);
+                    if let Some(pr) = self.selected.clone().filter(|p| p.id == pr_id) {
+                        self.load_detail(&pr, true);
+                    }
                 }
             }
             Msg::Thread { pr_id, thread, result, what } => {
@@ -1326,6 +1383,32 @@ impl App {
         });
     }
 
+    /// Add or remove a label on the selected PR. Shows the change right
+    /// away; a failure reloads the PR, which puts it back.
+    fn set_label(&mut self, mut label: github::Label, on: bool) {
+        let Some(pr) = self.selected.clone() else { return };
+        if label.id.is_empty() {
+            // Cached details may predate label ids: find it by name.
+            let known = self.repo_labels.get(&pr.repository.name_with_owner).and_then(|l| l.data.clone());
+            match known.and_then(|l| l.iter().find(|k| k.name == label.name).map(|k| k.id.clone())) {
+                Some(id) => label.id = id,
+                None => return self.show_toast(format!("Couldn't find label \"{}\". Refresh and try again.", label.name), true),
+            }
+        }
+        if let Some(d) = self.details.get_mut(&pr.id).and_then(|e| e.data.as_mut()) {
+            let nodes = &mut Arc::make_mut(d).labels.nodes;
+            nodes.retain(|l| l.name != label.name);
+            if on {
+                nodes.push(label.clone());
+            }
+        }
+        *self.labels_in_flight.entry(pr.id.clone()).or_default() += 1;
+        self.spawn(move |c, tx| {
+            let result = c.set_label(&pr.id, &label.id, on);
+            let _ = tx.send(Msg::Labeled { pr_id: pr.id, name: label.name, on, result });
+        });
+    }
+
     /// GitHub-flavored Markdown turned into what the viewer understands.
     /// Cached, since it runs for every comment on every frame.
     pub fn markdown_text(&mut self, body: &str, repo: &str) -> Arc<String> {
@@ -1578,6 +1661,19 @@ impl App {
                 }
                 self.thread_action(t, "Reply", move |c, id| c.reply_to_thread(id, &body));
             }
+            Action::LoadRepoLabels(repo) => {
+                let entry = self.repo_labels.entry(repo.clone()).or_default();
+                let fresh = entry.fetched.is_some_and(|t| t.elapsed() < DETAIL_FRESH);
+                if entry.loading || fresh {
+                    return;
+                }
+                entry.loading = true;
+                self.spawn(move |c, tx| {
+                    let result = c.repo_labels(&repo);
+                    let _ = tx.send(Msg::RepoLabels { repo, result });
+                });
+            }
+            Action::SetLabel(label, on) => self.set_label(label, on),
             Action::ResolveThread(t, resolve) => {
                 if !self.busy_threads.insert(t.clone()) {
                     return;
